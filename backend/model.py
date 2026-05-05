@@ -5,152 +5,128 @@ import torch.nn.functional as F
 import numpy as np
 from qiskit import QuantumCircuit
 from qiskit.circuit import ParameterVector
-from qiskit_aer import Aer
 from qiskit_machine_learning.neural_networks import EstimatorQNN
 from qiskit.quantum_info import SparsePauliOp
 from torch.autograd import Function
+from torchvision import models
 
-# ── Quantum Circuit Definition ──────────────────────────────────────────────
-def create_quantum_circuit(n_qubits=4):
-    x_params = ParameterVector("x", n_qubits)
-    w_params = ParameterVector("w", n_qubits)
-    
+N_QUBITS  = 4
+N_Q_LAYERS = 2
+
+# ── Quantum Circuit ──────────────────────────────────────────────────────────
+def create_quantum_circuit(n_qubits=N_QUBITS, n_layers=N_Q_LAYERS):
+    n_weights = n_qubits * n_layers * 2
+    x_params  = ParameterVector("x", n_qubits)
+    w_params  = ParameterVector("w", n_weights)
     qc = QuantumCircuit(n_qubits)
-    # Feature encoding
     for i in range(n_qubits):
         qc.ry(x_params[i], i)
+    wi = 0
+    for _ in range(n_layers):
+        for i in range(n_qubits):
+            qc.rx(w_params[wi], i); wi += 1
+            qc.rz(w_params[wi], i); wi += 1
+        for i in range(n_qubits - 1):
+            qc.cx(i, i + 1)
+        qc.cx(n_qubits - 1, 0)
+    return qc, x_params, w_params, n_weights
 
-    # Variational layer
-    for i in range(n_qubits):
-        qc.rx(w_params[i], i)
-        qc.rz(w_params[i], i)
-
-    # Entanglement
-    for i in range(n_qubits - 1):
-        qc.cx(i, i + 1)
-    qc.cx(n_qubits - 1, 0) # Close the loop
-
-    return qc, x_params, w_params
-
-# ── Custom Autograd Function for QNN ────────────────────────────────────────
+# ── Autograd bridge ──────────────────────────────────────────────────────────
 class QuantumFunction(Function):
     @staticmethod
     def forward(ctx, inputs, weights, qnn):
         ctx.qnn = qnn
         ctx.save_for_backward(inputs, weights)
-
-        inputs_np = inputs.detach().cpu().numpy()
-        weights_np = weights.detach().cpu().numpy()
-
-        results = []
-        for inp in inputs_np:
-            raw = qnn.forward(inp, weights_np)
-            # EstimatorQNN forward returns an array of shape (num_observables,)
-            val = float(np.array(raw).flatten()[0])
-            results.append(val)
-
-        results_np = np.array(results, dtype=np.float32)
-        return torch.from_numpy(results_np).unsqueeze(1).to(inputs.device)
+        inp_np = inputs.detach().cpu().numpy()
+        w_np   = weights.detach().cpu().numpy()
+        res = [float(np.array(qnn.forward(inp, w_np)).flatten()[0]) for inp in inp_np]
+        return torch.tensor(res, dtype=torch.float32).unsqueeze(1).to(inputs.device)
 
     @staticmethod
-    def backward(ctx, grad_output):
+    def backward(ctx, grad_out):
         inputs, weights = ctx.saved_tensors
         qnn = ctx.qnn
+        inp_np, w_np, eps = inputs.detach().cpu().numpy(), weights.detach().cpu().numpy(), 0.01
+        ig = torch.zeros_like(inputs)
+        for b in range(inp_np.shape[0]):
+            for i in range(inp_np.shape[1]):
+                ip, im = inp_np[b].copy(), inp_np[b].copy()
+                ip[i] += eps; im[i] -= eps
+                ig[b, i] = (float(np.array(qnn.forward(ip, w_np)).flatten()[0]) -
+                            float(np.array(qnn.forward(im, w_np)).flatten()[0])) / (2*eps)
+        ig *= grad_out
+        wg = torch.zeros_like(weights)
+        for i in range(w_np.shape[0]):
+            wp, wm = w_np.copy(), w_np.copy(); wp[i] += eps; wm[i] -= eps
+            bg = sum(float(np.array(qnn.forward(inp_np[b], wp)).flatten()[0]) -
+                     float(np.array(qnn.forward(inp_np[b], wm)).flatten()[0])
+                     for b in range(inp_np.shape[0])) / (2*eps)
+            wg[i] = bg * grad_out.mean()
+        return ig, wg, None
 
-        inputs_np = inputs.detach().cpu().numpy()
-        weights_np = weights.detach().cpu().numpy()
-        eps = 0.01
-
-        # Gradient w.r.t inputs
-        input_grads = torch.zeros_like(inputs)
-        for b in range(inputs_np.shape[0]):
-            for i in range(inputs_np.shape[1]):
-                inp_plus = inputs_np[b].copy()
-                inp_plus[i] += eps
-                inp_minus = inputs_np[b].copy()
-                inp_minus[i] -= eps
-                
-                f_plus = float(np.array(qnn.forward(inp_plus, weights_np)).flatten()[0])
-                f_minus = float(np.array(qnn.forward(inp_minus, weights_np)).flatten()[0])
-                input_grads[b, i] = (f_plus - f_minus) / (2 * eps)
-
-        input_grads = input_grads * grad_output
-
-        # Gradient w.r.t quantum weights
-        weight_grads = torch.zeros_like(weights)
-        for i in range(weights_np.shape[0]):
-            w_plus = weights_np.copy()
-            w_plus[i] += eps
-            w_minus = weights_np.copy()
-            w_minus[i] -= eps
-            
-            batch_grad = 0.0
-            for b in range(inputs_np.shape[0]):
-                f_plus = float(np.array(qnn.forward(inputs_np[b], w_plus)).flatten()[0])
-                f_minus = float(np.array(qnn.forward(inputs_np[b], w_minus)).flatten()[0])
-                batch_grad += (f_plus - f_minus) / (2 * eps)
-            weight_grads[i] = batch_grad * grad_output.mean()
-
-        return input_grads, weight_grads, None
-
-# ── Quantum Layer as proper nn.Module ────────────────────────────────────────
+# ── Quantum Layer ────────────────────────────────────────────────────────────
 class QuantumLayer(nn.Module):
-    def __init__(self, n_qubits=4):
+    def __init__(self, n_qubits=N_QUBITS, n_layers=N_Q_LAYERS):
         super().__init__()
-        self.n_qubits = n_qubits
-        qc, x_params, w_params = create_quantum_circuit(n_qubits)
-        
-        self.qnn = EstimatorQNN(
-            circuit=qc,
-            input_params=x_params,
-            weight_params=w_params,
-            observables=SparsePauliOp("ZZZI"),
-        )
-        self.weights = nn.Parameter(torch.randn(n_qubits) * 0.01)
+        qc, xp, wp, nw = create_quantum_circuit(n_qubits, n_layers)
+        self.qnn = EstimatorQNN(circuit=qc, input_params=xp, weight_params=wp,
+                                observables=SparsePauliOp("Z" * n_qubits))
+        self.weights = nn.Parameter(torch.randn(nw) * 0.01)
 
     def forward(self, x):
         return QuantumFunction.apply(x, self.weights, self.qnn)
 
-# ── Improved QC-CNN Model ────────────────────────────────────────────────────
+# ── QCCNN: ResNet18 backbone + Quantum Residual Fusion ──────────────────────
 class QCCNN(nn.Module):
-    def __init__(self, n_qubits=4):
+    """
+    ResNet18 (pretrained) -> 512-d features
+      Classical head: 512 -> 256 -> 128 -> 1 (c_logit)
+      Quantum neck:   512 -> 128 -> N_QUBITS -> tanh*pi -> Quantum (q_out)
+      Output: sigmoid(alpha)*q_out + (1-sigmoid(alpha))*c_logit
+    """
+    def __init__(self, n_qubits=N_QUBITS, n_q_layers=N_Q_LAYERS):
         super().__init__()
         self.n_qubits = n_qubits
 
-        self.conv = nn.Sequential(
-            nn.Conv2d(1, 16, 3, padding=1),
-            nn.BatchNorm2d(16),
-            nn.ReLU(),
-            nn.MaxPool2d(2),
+        backbone = models.resnet18(weights=models.ResNet18_Weights.IMAGENET1K_V1)
+        self.backbone = nn.Sequential(*list(backbone.children())[:-1])
 
-            nn.Conv2d(16, 32, 3, padding=1),
-            nn.BatchNorm2d(32),
+        self.classical_head = nn.Sequential(
+            nn.Linear(512, 256),
+            nn.BatchNorm1d(256),
             nn.ReLU(),
-            nn.MaxPool2d(2),
-            nn.AdaptiveAvgPool2d((2,2))
+            nn.Dropout(0.4),
+            nn.Linear(256, 128),
+            nn.BatchNorm1d(128),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(128, 1),
         )
 
-        # 32 * 2 * 2 = 128
-        self.fc1 = nn.Linear(128, 64)
-        self.fc2 = nn.Linear(64, 32)
-        self.fc3 = nn.Linear(32, n_qubits, bias=False)
+        self.quantum_neck = nn.Sequential(
+            nn.Linear(512, 128),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(128, n_qubits, bias=False),
+        )
 
-        self.dropout = nn.Dropout(0.3)
-        self.quantum = QuantumLayer(n_qubits)
+        self.quantum = QuantumLayer(n_qubits, n_q_layers)
+        self.fusion_alpha = nn.Parameter(torch.tensor(0.3))
 
     def forward(self, x):
-        # x shape: (Batch, 1, 64, 64)
-        x = self.conv(x)
-        x = x.view(x.size(0), -1)
-        
-        x = F.relu(self.fc1(x))
-        x = self.dropout(x)
-        x = F.relu(self.fc2(x))
-        x = self.dropout(x)
-        
-        x = self.fc3(x)
-        # Scale to [-pi, pi] for quantum encoding
-        x = torch.tanh(x) * torch.pi
-        
-        x = self.quantum(x)
-        return x
+        feats   = self.backbone(x).squeeze(-1).squeeze(-1)
+        c_logit = self.classical_head(feats)
+        q_in    = torch.tanh(self.quantum_neck(feats)) * torch.pi
+        q_out   = self.quantum(q_in)
+        alpha   = torch.sigmoid(self.fusion_alpha)
+        return alpha * q_out + (1.0 - alpha) * c_logit
+
+    def freeze_backbone(self):
+        for p in self.backbone.parameters(): p.requires_grad = False
+
+    def unfreeze_last_blocks(self, n_blocks=2):
+        for child in list(self.backbone.children())[-n_blocks:]:
+            for p in child.parameters(): p.requires_grad = True
+
+    def unfreeze_all(self):
+        for p in self.backbone.parameters(): p.requires_grad = True

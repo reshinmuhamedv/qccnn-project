@@ -11,8 +11,8 @@ ENV/
 __pycache__/
 *.py[cod]
 *$py.class
-Backend/Dataset/
-backend/Trained_models/
+backend/data/
+# backend/Trained_models/ - Including model in upload
 
 # Environment variables
 .env

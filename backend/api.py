@@ -2,6 +2,8 @@
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 import torch
+import torchvision.transforms as transforms
+from PIL import Image
 import cv2
 import numpy as np
 import io
@@ -24,8 +26,8 @@ app.add_middleware(
 )
 
 BASE = os.path.dirname(__file__)
-# Updated to match the improved model filename from Colab
-MODEL_PATH = os.path.join(BASE, "Trained_models", "cataract_qcnn_model.pth")
+# Updated to match the newly trained local model
+MODEL_PATH = os.path.join(BASE, "Trained_models", "best_qccnn.pth")
 
 # Global model state
 model = None
@@ -73,24 +75,33 @@ def health():
         "device": str(device)
     }
 
+def apply_clahe(img_gray):
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    return clahe.apply(img_gray)
+
 def preprocess_image(file_bytes: bytes) -> torch.Tensor:
-    # 1. Convert bytes to numpy array
+    # 1. Decode grayscale
     nparr = np.frombuffer(file_bytes, np.uint8)
-    # 2. Decode as Grayscale (match cv2.imread(..., 0))
-    img = cv2.imdecode(nparr, cv2.IMREAD_GRAYSCALE)
-    if img is None:
+    image = cv2.imdecode(nparr, cv2.IMREAD_GRAYSCALE)
+    if image is None:
         raise ValueError("Could not decode image")
-    
-    # 3. Resize to 64x64
-    img = cv2.resize(img, (64, 64))
-    
-    # 4. Normalize to [-1, 1] (Match transforms.Normalize(mean=[0.5], std=[0.5]))
-    img = (img.astype("float32") / 255.0 - 0.5) / 0.5
-    
-    # 5. Convert to Tensor (1, 1, 64, 64) -> [Batch, Channel, H, W]
-    tensor = torch.from_numpy(img).unsqueeze(0).unsqueeze(0)
-    
-    return tensor.to(device)
+
+    # 2. CLAHE enhancement (matches training pipeline)
+    image = apply_clahe(image)
+
+    # 3. Convert to 3-channel RGB for ResNet18 backbone
+    image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+
+    # 4. ImageNet normalization at 224x224 (matches training)
+    transform = transforms.Compose([
+        transforms.ToPILImage(),
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406],
+                             std=[0.229, 0.224, 0.225]),
+    ])
+
+    return transform(image).unsqueeze(0).to(device)
 
 @app.post("/api/predict")
 async def predict(file: UploadFile = File(...)):
@@ -111,16 +122,15 @@ async def predict(file: UploadFile = File(...)):
     
     inference_time = (time.time() - start_time) * 1000
 
-    # Label logic: 0 = normal, 1 = cataract
-    # Improved Colab uses 0.3 threshold for better recall
-    threshold = 0.3
+    # Threshold calibrated from training evaluation (ResNet18+Quantum v3)
+    threshold = 0.24
     if prob >= threshold:
         label = "cataract"
-        # For display confidence, we can show the probability relative to threshold or just raw prob
         confidence = prob
     else:
         label = "normal"
         confidence = 1.0 - prob
+
 
     return {
         "prediction": label,
